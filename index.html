@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Farbis</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:#0f2a2e; color:#eef6f4; font-family:"Segoe UI",sans-serif; }
+  main { width:min(90%,440px); text-align:center; }
+  h1 { font-size:3rem; margin:0; }
+  button { margin:24px 0; padding:18px 36px; font:inherit; font-weight:600; border:0; border-radius:8px; background:#ffc857; color:#0f2a2e; cursor:pointer; }
+  #orb { width:110px; height:110px; margin:24px auto 0; border-radius:50%; background:radial-gradient(circle,#ffc857,#1d6b72 70%); }
+  body.listening #orb { animation:pulse 1s infinite alternate; }
+  body.speaking #orb { animation:pulse .35s infinite alternate; }
+  @keyframes pulse { to { transform:scale(1.18); box-shadow:0 0 40px #ffc857; } }
+  @media (prefers-reduced-motion:reduce) { #orb { animation:none !important; } }
+  #log { background:#173a3f; border-radius:8px; padding:16px; min-height:80px; font-size:1.2rem; line-height:1.8; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Farbis</h1>
+  <div id="orb"></div>
+  <button id="talk">Farbis se baat karo</button>
+  <div id="log" dir="auto" aria-live="polite">بٹن دبائیں اور بولیں</div>
+</main>
+<script>
+const button = document.getElementById("talk");
+const log = document.getElementById("log");
+const API = "https://generativelanguage.googleapis.com/v1beta/models/";
+let audio, rec, source, live = false, history = [];
+
+let apiKey = "";
+const enc = new TextEncoder();
+const bytes64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const to64 = b => btoa(String.fromCharCode(...new Uint8Array(b)));
+
+async function makeLock(password, salt) {
+  const base = await crypto.subtle.importKey("raw", enc.encode(password), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", salt, iterations: 300000, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+
+async function unlock() {
+  if (apiKey) return true;
+  const saved = JSON.parse(localStorage.getItem("farbisLock") || "null");
+  if (saved) {
+    const password = prompt("Farbis password");
+    if (!password) return false;
+    try {
+      const lock = await makeLock(password, bytes64(saved.salt));
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes64(saved.iv) }, lock, bytes64(saved.data));
+      apiKey = new TextDecoder().decode(plain);
+      return true;
+    } catch (e) {
+      log.textContent = "Password ghalat hai";
+      return false;
+    }
+  }
+  const key = (localStorage.getItem("farbisKey") || prompt("Paste your Gemini API key") || "").trim();
+  if (!key) return false;
+  const password = prompt("Naya Farbis password banao (kam az kam 6 huroof)");
+  if (!password || password.length < 6) { log.textContent = "Password kam az kam 6 huroof ka rakho"; return false; }
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const data = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await makeLock(password, salt), enc.encode(key));
+  localStorage.setItem("farbisLock", JSON.stringify({ salt: to64(salt), iv: to64(iv), data: to64(data) }));
+  localStorage.removeItem("farbisKey");
+  apiKey = key;
+  return true;
+}
+
+async function call(models, body, key) {
+  let res, data;
+  for (const model of models) {
+    res = await fetch(API + model + ":generateContent", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": key },
+      body: JSON.stringify(body)
+    });
+    data = await res.json();
+    if (res.ok) return data;
+  }
+  if (res.status === 403) { localStorage.removeItem("farbisLock"); apiKey = ""; }
+  throw new Error(res.status + ": " + data.error.message);
+}
+
+function browserVoice(text) {
+  const u = new SpeechSynthesisUtterance(text);
+  const voice = speechSynthesis.getVoices().find(v => v.lang.startsWith("ur"));
+  if (!voice) { log.textContent = text + " (Urdu awaaz abhi available nahi)"; return Promise.resolve(); }
+  u.voice = voice;
+  return new Promise(done => { u.onend = u.onerror = done; speechSynthesis.speak(u); });
+}
+
+async function speak(text, key) {
+  try {
+    const speech = line => ({
+      contents: [{ parts: [{ text: line }] }],
+      generationConfig: {
+        responseModalities: ["AUDIO"],
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Puck" } } }
+      }
+    });
+    let data;
+    try {
+      data = await call(["gemini-3.8-flash-lite-tts"], speech(text), key);
+    } catch (e) {
+      data = await call(["gemini-3.1-flash-tts-preview"], speech("Say naturally in Urdu: " + text), key);
+    }
+    const bytes = Uint8Array.from(atob(data.candidates[0].content.parts[0].inlineData.data), c => c.charCodeAt(0));
+    let buffer;
+    if (String.fromCharCode(...bytes.slice(0, 4)) === "RIFF") {
+      buffer = await audio.decodeAudioData(bytes.buffer);
+    } else {
+      const pcm = new Int16Array(bytes.buffer, 0, Math.floor(bytes.length / 2));
+      buffer = audio.createBuffer(1, pcm.length, 24000);
+      buffer.getChannelData(0).set(Float32Array.from(pcm, n => n / 32768));
+    }
+    source = audio.createBufferSource();
+    source.buffer = buffer;
+    source.connect(audio.destination);
+    if (!live) return;
+    await new Promise(done => { source.onended = done; source.start(); });
+  } catch (err) {
+    console.error(err);
+    if (live) await browserVoice(text);
+  }
+}
+
+async function answer(q) {
+  if (/youtube|یوٹیوب/i.test(q) && /open|kholo|کھولو/i.test(q)) { location.href = "https://youtube.com"; return; }
+  if (/whatsapp|واٹس ?ایپ/i.test(q) && /open|kholo|کھولو/i.test(q)) { location.href = "https://web.whatsapp.com"; return; }
+  const search = q.match(/^(?:گوگل پر )?(.+?) (?:سرچ کرو|تلاش کرو)$/);
+  if (search) { location.href = "https://www.google.com/search?q=" + encodeURIComponent(search[1]); return; }
+  const key = apiKey;
+  log.textContent = "سوچ رہا ہوں...";
+  try {
+    const models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"];
+    if (/تفصیل|سوچ کر/.test(q)) models.unshift(models.pop());
+    const body = {
+      system_instruction: { parts: [{ text: "You are Farbis, a voice assistant. Always reply in simple Urdu written in Urdu script. Answer directly in one short sentence under 20 words, longer only if asked for detail. No markdown. Say so if you are not sure. Current date and time: " + new Date().toString() }] },
+      contents: [...history, { role: "user", parts: [{ text: q }] }]
+    };
+    if (/آج|تازہ|خبر|موسم|قیمت|اسکور/.test(q)) body.tools = [{ google_search: {} }];
+    let data;
+    try {
+      data = await call(models, body, key);
+    } catch (err) {
+      if (!body.tools) throw err;
+      delete body.tools;
+      data = await call(models, body, key);
+    }
+    const text = data.candidates[0].content.parts.map(p => p.text || "").join("");
+    history.push({ role: "user", parts: [{ text: q }] }, { role: "model", parts: [{ text }] });
+    history = history.slice(-12);
+    log.textContent = text;
+    document.body.className = "speaking";
+    await speak(text, key);
+  } catch (err) {
+    log.textContent = "Masla: " + err.message;
+    stop();
+  }
+}
+
+function listen() {
+  if (live) rec.start();
+}
+
+function stop() {
+  live = false;
+  document.body.className = "";
+  button.textContent = "Farbis se baat karo";
+  if (rec) rec.abort();
+  if (source) try { source.stop(); } catch (e) {}
+  speechSynthesis.cancel();
+}
+
+const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+if (!Recognition) {
+  log.textContent = "Is file ko Google Chrome mein kholo.";
+} else {
+  rec = new Recognition();
+  rec.lang = "ur-PK";
+  rec.onstart = () => { document.body.className = "listening"; };
+  rec.onresult = async e => {
+    document.body.className = "";
+    await answer(e.results[0][0].transcript);
+    listen();
+  };
+  rec.onerror = e => {
+    if (e.error !== "aborted") { stop(); log.textContent = "Mic ruk gaya: " + e.error; }
+  };
+  button.onclick = async () => {
+    if (live) return stop();
+    if (!await unlock()) return;
+    live = true;
+    button.textContent = "Band karo";
+    audio = audio || new AudioContext();
+    audio.resume();
+    listen();
+  };
+}
+</script>
+</body>
+</html>
